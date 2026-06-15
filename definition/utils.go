@@ -16,3 +16,9 @@ type Coordinates struct {
 	Y float32
 	Z float32
 }
+
+type Telemetry struct {
+	Physics    *Physics    `json:"physics,omitempty"`
+	Graphics   *Graphics   `json:"graphics,omitempty"`
+	StaticInfo *StaticInfo `json:"static_info,omitempty"`
+}

@@ -5,51 +5,51 @@ package definition
 // フィールド順序・型は AssettoCorsaRallyTelemetryReader の StaticInfo.cs
 // (StructLayout Pack=4, CharSet=Unicode) に完全準拠しています。
 type StaticInfo struct {
-	SMVersion                [15]uint16 // wchar_t[15]
-	ACVersion                [15]uint16 // wchar_t[15]
-	NumberOfSessions         int32
-	NumCars                  int32
-	CarModel                 [33]uint16 // *カーモデル名
-	Track                    [33]uint16 // wchar_t[33]
-	PlayerName               [33]uint16 // wchar_t[33]
-	PlayerSurname            [33]uint16 // wchar_t[33]
-	PlayerNick               [33]uint16 // wchar_t[33]
-	SectorCount              int32
-	MaxTorque                float32
-	MaxPower                 float32
-	MaxRpm                   int32
-	MaxFuel                  float32
-	SuspensionMaxTravel      [4]float32
-	TyreRadius               [4]float32
-	MaxTurboBoost            float32
-	Deprecated_1             float32
-	Deprecated_2             float32
-	PenaltiesEnabled         int32
-	AidFuelRate              float32
-	AidTireRate              float32
-	AidMechanicalDamage      float32
-	AidAllowTyreBlankets     int32
-	AidStability             float32
-	AidAutoClutch            int32
-	AidAutoBlip              int32
-	HasDRS                   int32
-	HasERS                   int32
-	HasKERS                  int32
-	KersMaxJ                 float32
-	EngineBrakeSettingsCount int32
-	ErsPowerControllerCount  int32
-	TrackSplineLength        float32    // *トラックの標準長 m
-	TrackConfiguration       [33]uint16 // wchar_t[33]
-	ErsMaxJ                  float32
-	IsTimedRace              int32
-	HasExtraLap              int32
-	CarSkin                  [33]uint16 // wchar_t[33]
-	ReversedGridPositions    int32
-	PitWindowStart           int32
-	PitWindowEnd             int32
-	IsOnline                 int32
-	DryTyresName             [33]uint16 // wchar_t[33]
-	WetTyresName             [33]uint16 // wchar_t[33]
+	SMVersion                [15]uint16 `json:"-"`                   // SMバージョン
+	ACVersion                [15]uint16 `json:"-"`                   // ACバージョン
+	NumberOfSessions         int32      `json:"-"`                   // セッション数
+	NumCars                  int32      `json:"-"`                   // 車両数
+	CarModel                 [33]uint16 `json:"car_model"`           // *カーモデル名
+	Track                    [33]uint16 `json:"-"`                   // トラック
+	PlayerName               [33]uint16 `json:"-"`                   // プレイヤー名
+	PlayerSurname            [33]uint16 `json:"-"`                   // プレイヤー姓
+	PlayerNick               [33]uint16 `json:"-"`                   // プレイヤーニックネーム
+	SectorCount              int32      `json:"-"`                   // セクター数
+	MaxTorque                float32    `json:"-"`                   // 最大トルク
+	MaxPower                 float32    `json:"-"`                   // 最大パワー
+	MaxRpm                   int32      `json:"-"`                   // 最大回転数
+	MaxFuel                  float32    `json:"-"`                   // 最大燃料
+	SuspensionMaxTravel      [4]float32 `json:"-"`                   // サスペンション最大トラベル
+	TyreRadius               [4]float32 `json:"-"`                   // タイヤ半径
+	MaxTurboBoost            float32    `json:"-"`                   // 最大ターボブースト
+	Deprecated_1             float32    `json:"-"`                   // 廃止
+	Deprecated_2             float32    `json:"-"`                   // 廃止
+	PenaltiesEnabled         int32      `json:"-"`                   // ペナルティ有効
+	AidFuelRate              float32    `json:"-"`                   // 燃料アシスト
+	AidTireRate              float32    `json:"-"`                   // タイヤアシスト
+	AidMechanicalDamage      float32    `json:"-"`                   // メカニカルダメージアシスト
+	AidAllowTyreBlankets     int32      `json:"-"`                   // タイヤブランケット許可
+	AidStability             float32    `json:"-"`                   // スタビリティアシスト
+	AidAutoClutch            int32      `json:"-"`                   // オートクラッチアシスト
+	AidAutoBlip              int32      `json:"-"`                   // オートブリップアシスト
+	HasDRS                   int32      `json:"-"`                   // DRS有効
+	HasERS                   int32      `json:"-"`                   // ERS有効
+	HasKERS                  int32      `json:"-"`                   // KERS有効
+	KersMaxJ                 float32    `json:"-"`                   // KERS最大エネルギー
+	EngineBrakeSettingsCount int32      `json:"-"`                   // エンジンブレーキ設定数
+	ErsPowerControllerCount  int32      `json:"-"`                   // ERSパワーコントロール数
+	TrackSplineLength        float32    `json:"track_spline_length"` // *トラックの標準長 m
+	TrackConfiguration       [33]uint16 `json:"-"`                   // トラックコンフィギュレーション
+	ErsMaxJ                  float32    `json:"-"`                   // ERS最大エネルギー
+	IsTimedRace              int32      `json:"-"`                   // タイムレース
+	HasExtraLap              int32      `json:"-"`                   // エキストララップ
+	CarSkin                  [33]uint16 `json:"-"`                   // 車両スキン
+	ReversedGridPositions    int32      `json:"-"`                   // リバースグリッドポジション
+	PitWindowStart           int32      `json:"-"`                   // ピットウィンドウ開始
+	PitWindowEnd             int32      `json:"-"`                   // ピットウィンドウ終了
+	IsOnline                 int32      `json:"-"`                   // オンライン
+	DryTyresName             [33]uint16 `json:"-"`                   // ドライタイヤ名
+	WetTyresName             [33]uint16 `json:"-"`                   // ウェットタイヤ名
 }
 
 func (s *StaticInfo) SMVersionString() string {

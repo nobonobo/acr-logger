@@ -1,13 +1,19 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"ac-telemetry/definition"
 )
+
+const TimeStamp = "20060102_150405.999"
 
 var (
 	kernel32             = syscall.NewLazyDLL("kernel32.dll")
@@ -111,10 +117,21 @@ func getStaticInfo() (*definition.StaticInfo, error) {
 }
 
 func main() {
+	conf, err := os.UserConfigDir()
+	if err != nil {
+		log.Fatal("failed to get user cache dir", "error", err)
+	}
+	userDir := filepath.Join(conf, "ac-telemetry")
+	if err := os.MkdirAll(userDir, 0755); err != nil {
+		log.Fatal("failed to create user directory", "error", err)
+	}
 	tick := time.NewTicker(time.Millisecond)
 	lastPhysics := new(definition.Physics)
 	lastStaticInfo := new(definition.StaticInfo)
 	lastGraphics := new(definition.Graphics)
+	lastOutput := ""
+	var lastOutputFile *os.File
+	waitStop := 0
 	for range tick.C {
 		physics, err := getPhysics()
 		if err != nil {
@@ -137,21 +154,72 @@ func main() {
 		if physics.PacketId != lastPhysics.PacketId {
 			lastPhysics = physics
 			if physics.PacketId%1000 == 0 {
-				log.Printf("physics: %#v", physics)
+				b, _ := json.Marshal(physics)
+				log.Printf("physics: %s", string(b))
+			}
+			if physics.PacketId > 0 {
+				if lastOutputFile == nil && staticInfo.TrackSplineLength > 0 {
+					trackDir := filepath.Join(userDir, fmt.Sprintf("%f", staticInfo.TrackSplineLength), staticInfo.CarModelString())
+					if err := os.MkdirAll(trackDir, 0755); err != nil {
+						log.Fatalln("failed to create track directory:", err)
+					}
+					lastOutput = filepath.Join(trackDir, "current.json")
+					fp, err := os.Create(lastOutput)
+					if err != nil {
+						log.Fatalln("failed to create output file:", err)
+					}
+					lastOutputFile = fp
+					waitStop = 0
+				}
 			}
 		}
 		if graphics.PacketId != lastGraphics.PacketId {
 			lastGraphics = graphics
 			if graphics.PacketId%60 == 0 {
-				log.Printf("graphics: %#v", graphics)
-				log.Println("CurrentTime:", graphics.ICurrentTime)
+				b, _ := json.Marshal(graphics)
+				log.Printf("graphics: %s", string(b))
 				log.Println("DistanceTraveled:", graphics.DistanceTraveled, "/", staticInfo.TrackSplineLength)
 				log.Println("PlayerCarCoordinates:", graphics.PlayerCarCoordinates())
+			}
+			b, err := json.Marshal(&definition.Telemetry{
+				Physics:    physics,
+				Graphics:   graphics,
+				StaticInfo: staticInfo,
+			})
+			if err != nil {
+				log.Fatal("json marshal failed:", err)
+			}
+			if lastOutputFile != nil {
+				fmt.Fprintln(lastOutputFile, string(b))
+			}
+		} else {
+			if waitStop < 100 {
+				waitStop++
+			} else {
+				if lastOutputFile != nil {
+					info, err := lastOutputFile.Stat()
+					if err != nil {
+						log.Fatalln("failed to stat output file:", err)
+					}
+					empty := info.Size() == 0
+					lastOutputFile.Close()
+					if empty {
+						os.Remove(lastOutput)
+					} else {
+						next := filepath.Join(filepath.Dir(lastOutput), fmt.Sprintf("telemetry-%s.json", time.Now().Format(TimeStamp)))
+						if err := os.Rename(lastOutput, next); err != nil {
+							log.Fatalln("failed to rename output file:", err)
+						}
+					}
+				}
+				lastOutputFile = nil
+				lastOutput = ""
 			}
 		}
 		if staticInfo.CarModelString() != lastStaticInfo.CarModelString() {
 			lastStaticInfo = staticInfo
-			log.Printf("static: %#v", staticInfo)
+			b, _ := json.Marshal(staticInfo)
+			log.Printf("staticInfo: %s", string(b))
 			log.Println("CarModelString:", staticInfo.CarModelString())
 		}
 	}
