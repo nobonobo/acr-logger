@@ -157,20 +157,18 @@ func main() {
 				b, _ := json.Marshal(physics)
 				log.Printf("physics: %s", string(b))
 			}
-			if physics.PacketId > 0 {
-				if lastOutputFile == nil && staticInfo.TrackSplineLength > 0 {
-					trackDir := filepath.Join(userDir, fmt.Sprintf("%f", staticInfo.TrackSplineLength), staticInfo.CarModelString())
-					if err := os.MkdirAll(trackDir, 0755); err != nil {
-						log.Fatalln("failed to create track directory:", err)
-					}
-					lastOutput = filepath.Join(trackDir, "current.json")
-					fp, err := os.Create(lastOutput)
-					if err != nil {
-						log.Fatalln("failed to create output file:", err)
-					}
-					lastOutputFile = fp
-					waitStop = 0
+			if lastOutputFile == nil && staticInfo.TrackSplineLength > 0 {
+				trackDir := filepath.Join(userDir, fmt.Sprintf("%f", staticInfo.TrackSplineLength), staticInfo.CarModelString())
+				if err := os.MkdirAll(trackDir, 0755); err != nil {
+					log.Fatalln("failed to create track directory:", err)
 				}
+				lastOutput = filepath.Join(trackDir, "current.json")
+				fp, err := os.Create(lastOutput)
+				if err != nil {
+					log.Fatalln("failed to create output file:", err)
+				}
+				lastOutputFile = fp
+				waitStop = 0
 			}
 		}
 		if graphics.PacketId != lastGraphics.PacketId {
@@ -193,7 +191,7 @@ func main() {
 				fmt.Fprintln(lastOutputFile, string(b))
 			}
 		} else {
-			if waitStop < 100 {
+			if waitStop < 1000 {
 				waitStop++
 			} else {
 				if lastOutputFile != nil {
