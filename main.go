@@ -4,13 +4,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
 	"time"
 	"unsafe"
 
+	"github.com/marben/irpc"
 	telemetry "github.com/nobonobo/ac-telemetry"
+	"github.com/nobonobo/diy-controller/service"
+	"github.com/nobonobo/q16"
+	"go.bug.st/serial"
 )
 
 const TimeStamp = "20060102_150405.999"
@@ -128,7 +133,81 @@ func getStaticInfo() (*telemetry.StaticInfo, error) {
 	return &dst, nil
 }
 
+type FFB struct {
+	svc     *service.ServiceIrpcClient
+	active  bool
+	params  [4]service.Vibration
+	started [4]bool
+}
+
+func NewFFB(svc *service.ServiceIrpcClient) *FFB {
+	params := [4]service.Vibration{
+		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 30 * q16.Scale},
+		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 40 * q16.Scale},
+		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 50 * q16.Scale},
+		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 60 * q16.Scale},
+	}
+	return &FFB{svc: svc, params: params}
+}
+func (f *FFB) Activate() {
+	for i := 0; i < 1; i++ {
+		if !f.started[i] {
+			if err := f.svc.StartVibration(i); err == nil {
+				f.started[i] = true
+			} else {
+				log.Printf("failed to start vibration %d: %v", i, err)
+			}
+		}
+	}
+	f.active = true
+}
+
+func (f *FFB) Deactivate() {
+	if f.active {
+		if err := f.svc.StopAll(); err != nil {
+			log.Printf("failed to stop all vibration: %v", err)
+		}
+		for i := 0; i < 1; i++ {
+			if f.started[i] {
+				if err := f.svc.StopVibration(i); err == nil {
+					f.started[i] = false
+				} else {
+					log.Printf("failed to start vibration %d: %v", i, err)
+				}
+			}
+		}
+	}
+	f.active = false
+}
+
+func (f *FFB) Update() error {
+	if !f.active {
+		return nil
+	}
+	for i := 0; i < 1; i++ {
+		if err := f.svc.SetVibration(i, &f.params[i]); err != nil {
+			log.Printf("failed to set vibration %d: %v", i, err)
+		}
+	}
+	return nil
+}
+
+func (f *FFB) SetVibration(index int, freq, gain float32) error {
+	if index < 0 || index >= 4 {
+		return fmt.Errorf("invalid index: %d", index)
+	}
+	if gain < 0 || gain > 1 {
+		return fmt.Errorf("invalid gain: %f", gain)
+	}
+	param := f.params[index]
+	param.Frequency = int32(freq * float32(q16.Scale))
+	param.Gain = int32(gain * float32(q16.Scale))
+	f.params[index] = param
+	return nil
+}
+
 type State struct {
+	ffb              *FFB
 	file             *os.File
 	recorded         int
 	staticInfo       *telemetry.StaticInfo
@@ -141,8 +220,8 @@ type State struct {
 	lastGraphicsTime time.Time
 }
 
-func NewState() *State {
-	return &State{}
+func NewState(ffb *FFB) *State {
+	return &State{ffb: ffb}
 }
 
 func (s *State) Start() error {
@@ -163,9 +242,10 @@ func (s *State) Start() error {
 	}
 	s.file = fp
 	log.Println("Recording Start ==================================")
-	b, _ := json.MarshalIndent(s.staticInfo, "", "  ")
-	log.Printf("staticInfo: %s", string(b))
+	//b, _ := json.MarshalIndent(s.staticInfo, "", "  ")
+	//log.Printf("staticInfo: %s", string(b))
 	log.Println("CarModelString:", s.staticInfo.CarModelString())
+	s.ffb.Activate()
 	return nil
 }
 
@@ -188,6 +268,7 @@ func (s *State) Stop() error {
 	s.startTraveled = 0
 	s.distanceTraveled = 0
 	s.activeTime = time.Time{}
+	s.ffb.Deactivate()
 	return nil
 }
 
@@ -256,7 +337,8 @@ func (s *State) Update() error {
 		if s.startTraveled == 0 {
 			s.startTraveled = graphics.DistanceTraveled
 		}
-		restart := s.distanceTraveled > graphics.DistanceTraveled
+		restart := s.distanceTraveled > s.startTraveled+100
+		restart = restart && graphics.DistanceTraveled < s.startTraveled+100
 		if restart {
 			log.Println("Restart Detected")
 			if err := s.Stop(); err != nil {
@@ -268,14 +350,14 @@ func (s *State) Update() error {
 		s.distanceTraveled = graphics.DistanceTraveled
 		if s.lastGraphicsTime.IsZero() || time.Since(s.lastGraphicsTime) > 3*time.Second {
 			s.lastGraphicsTime = time.Now()
-			b, _ := json.MarshalIndent(graphics, "", "  ")
-			log.Printf("graphics: %s", string(b))
+			//b, _ := json.MarshalIndent(graphics, "", "  ")
+			//log.Printf("graphics: %s", string(b))
 			log.Println("DistanceTraveled:", graphics.DistanceTraveled, "/", s.staticInfo.TrackSplineLength)
 			log.Println("PlayerCarCoordinates:", graphics.PlayerCarCoordinates())
 			if s.physics != nil {
-				log.Printf("physics: %.1f %.1f %.1f %.1f %d %.1f %d",
+				log.Printf("physics: %.1f %.1f %.1f %.1f %d %.1f %d, slip:%v",
 					s.physics.Gas, s.physics.Brake, s.physics.Clutch, s.physics.SteerAngle, s.physics.Gear,
-					s.physics.SpeedKmh, s.physics.Rpms)
+					s.physics.SpeedKmh, s.physics.Rpms, s.physics.SlipRatio)
 			}
 		}
 		modified = true
@@ -295,6 +377,18 @@ func (s *State) Update() error {
 			s.physics = physics
 			modified = true
 		}
+		slip := math.Abs(float64(physics.SlipRatio[0] / 30))
+		slip += math.Abs(float64(physics.SlipRatio[1] / 30))
+		slip += math.Abs(float64(physics.SlipRatio[2] / 60))
+		slip += math.Abs(float64(physics.SlipRatio[3] / 60))
+		if slip > 0.04 {
+			slip = 0.04
+		}
+		freq := float32(10 + physics.SpeedKmh*0.5)
+		if freq > 50 {
+			freq = 50
+		}
+		s.ffb.SetVibration(0, freq, float32(slip))
 	}
 	if s.file == nil && modified {
 		if err := s.Start(); err != nil {
@@ -324,8 +418,34 @@ func (s *State) Update() error {
 }
 
 func main() {
+	conn, err := serial.Open("COM3", &serial.Mode{
+		BaudRate: 115200 * 8,
+		Parity:   serial.NoParity,
+		DataBits: 8,
+		StopBits: serial.OneStopBit,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	ep := irpc.NewEndpoint(conn)
+	svc, err := service.NewServiceIrpcClient(ep)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ffb := NewFFB(svc)
+	go func() {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for range tick.C {
+			if err := ffb.Update(); err != nil {
+				log.Print(err)
+			}
+		}
+	}()
 	tick := time.NewTicker(time.Millisecond)
-	state := NewState()
+	defer tick.Stop()
+	state := NewState(ffb)
 	for range tick.C {
 		if err := state.Update(); err != nil {
 			log.Print(err)
