@@ -1,2 +1,4 @@
+github.com/nobonobo/ac-telemetry v0.0.0-20260712030904-d0897245d521 h1:Z34chFMX3Qagp9aO4J2Uv8sXv4RYl9q4OlUGNem9VQQ=
+github.com/nobonobo/ac-telemetry v0.0.0-20260712030904-d0897245d521/go.mod h1:SKBQRNIfzjduP7ewdthho9BdNdOTL7bbd6p9lQHHK3o=
 golang.org/x/sys v0.38.0 h1:3yZWxaJjBmCWXqhN1qh02AkOnCQ1poK6oF+a7xWL6Gc=
 golang.org/x/sys v0.38.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=

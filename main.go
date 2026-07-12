@@ -10,7 +10,7 @@ import (
 	"time"
 	"unsafe"
 
-	"ac-telemetry/definition"
+	telemetry "github.com/nobonobo/ac-telemetry"
 )
 
 const TimeStamp = "20060102_150405.999"
@@ -18,7 +18,19 @@ const TimeStamp = "20060102_150405.999"
 var (
 	kernel32             = syscall.NewLazyDLL("kernel32.dll")
 	procOpenFileMappingW = kernel32.NewProc("OpenFileMappingW")
+	userDir              string
 )
+
+func init() {
+	conf, err := os.UserConfigDir()
+	if err != nil {
+		log.Fatal("failed to get user cache dir", "error", err)
+	}
+	userDir = filepath.Join(conf, "ac-telemetry")
+	if err := os.MkdirAll(userDir, 0755); err != nil {
+		log.Fatal("failed to create user directory", "error", err)
+	}
+}
 
 func boolToUintptr(b bool) uintptr {
 	if b {
@@ -68,7 +80,7 @@ func getByteSlice(addr uintptr, byteSize int) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(addr)), byteSize)
 }
 
-func getPhysics() (*definition.Physics, error) {
+func getPhysics() (*telemetry.Physics, error) {
 	handle, err := OpenFileMappingW(syscall.FILE_MAP_READ, false, "Local\\acpmf_physics")
 	if err != nil {
 		return nil, err
@@ -79,12 +91,12 @@ func getPhysics() (*definition.Physics, error) {
 		log.Fatal("Map failed:", err)
 	}
 	defer syscall.UnmapViewOfFile(addr)
-	var dst definition.Physics
-	*(*definition.Physics)(unsafe.Pointer(&dst)) = *(*definition.Physics)(unsafe.Pointer(addr))
+	var dst telemetry.Physics
+	*(*telemetry.Physics)(unsafe.Pointer(&dst)) = *(*telemetry.Physics)(unsafe.Pointer(addr))
 	return &dst, nil
 }
 
-func getGraphics() (*definition.Graphics, error) {
+func getGraphics() (*telemetry.Graphics, error) {
 	handle, err := OpenFileMappingW(syscall.FILE_MAP_READ, false, "Local\\acpmf_graphics")
 	if err != nil {
 		return nil, err
@@ -95,12 +107,12 @@ func getGraphics() (*definition.Graphics, error) {
 		log.Fatal("Map failed:", err)
 	}
 	defer syscall.UnmapViewOfFile(addr)
-	var dst definition.Graphics
-	*(*definition.Graphics)(unsafe.Pointer(&dst)) = *(*definition.Graphics)(unsafe.Pointer(addr))
+	var dst telemetry.Graphics
+	*(*telemetry.Graphics)(unsafe.Pointer(&dst)) = *(*telemetry.Graphics)(unsafe.Pointer(addr))
 	return &dst, nil
 }
 
-func getStaticInfo() (*definition.StaticInfo, error) {
+func getStaticInfo() (*telemetry.StaticInfo, error) {
 	handle, err := OpenFileMappingW(syscall.FILE_MAP_READ, false, "Local\\acpmf_static")
 	if err != nil {
 		return nil, err
@@ -111,114 +123,214 @@ func getStaticInfo() (*definition.StaticInfo, error) {
 		log.Fatal("Map failed:", err)
 	}
 	defer syscall.UnmapViewOfFile(addr)
-	var dst definition.StaticInfo
-	*(*definition.StaticInfo)(unsafe.Pointer(&dst)) = *(*definition.StaticInfo)(unsafe.Pointer(addr))
+	var dst telemetry.StaticInfo
+	*(*telemetry.StaticInfo)(unsafe.Pointer(&dst)) = *(*telemetry.StaticInfo)(unsafe.Pointer(addr))
 	return &dst, nil
 }
 
-func main() {
-	conf, err := os.UserConfigDir()
+type State struct {
+	file             *os.File
+	recorded         int
+	staticInfo       *telemetry.StaticInfo
+	graphics         *telemetry.Graphics
+	physics          *telemetry.Physics
+	startTraveled    float32
+	distanceTraveled float32
+	trackLength      float32
+	activeTime       time.Time
+	lastGraphicsTime time.Time
+}
+
+func NewState() *State {
+	return &State{}
+}
+
+func (s *State) Start() error {
+	if s.staticInfo == nil {
+		return fmt.Errorf("invalid static info")
+	}
+	trackDir := s.Dir(s.staticInfo)
+	if trackDir == "" {
+		return fmt.Errorf("invalid static info")
+	}
+	if err := os.MkdirAll(trackDir, 0755); err != nil {
+		return err
+	}
+	fpath := filepath.Join(trackDir, "current.jsonl")
+	fp, err := os.Create(fpath)
 	if err != nil {
-		log.Fatal("failed to get user cache dir", "error", err)
+		return err
 	}
-	userDir := filepath.Join(conf, "ac-telemetry")
-	if err := os.MkdirAll(userDir, 0755); err != nil {
-		log.Fatal("failed to create user directory", "error", err)
+	s.file = fp
+	log.Println("Recording Start ==================================")
+	b, _ := json.MarshalIndent(s.staticInfo, "", "  ")
+	log.Printf("staticInfo: %s", string(b))
+	log.Println("CarModelString:", s.staticInfo.CarModelString())
+	return nil
+}
+
+func (s *State) Stop() error {
+	if s.file == nil {
+		return nil
 	}
-	tick := time.NewTicker(time.Millisecond)
-	lastPhysics := new(definition.Physics)
-	lastStaticInfo := new(definition.StaticInfo)
-	lastGraphics := new(definition.Graphics)
-	lastOutput := ""
-	var lastOutputFile *os.File
-	waitStop := 0
-	for range tick.C {
-		physics, err := getPhysics()
-		if err != nil {
-			log.Print(err)
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		graphics, err := getGraphics()
-		if err != nil {
-			log.Print(err)
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		staticInfo, err := getStaticInfo()
-		if err != nil {
-			log.Print(err)
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		if physics.PacketId != lastPhysics.PacketId {
-			lastPhysics = physics
-			if physics.PacketId%1000 == 0 {
-				b, _ := json.Marshal(physics)
-				log.Printf("physics: %s", string(b))
+	log.Println("Recording Stop ===================================")
+	lastOutput := s.file.Name()
+	s.file.Close()
+	next := filepath.Join(filepath.Dir(lastOutput), fmt.Sprintf("telemetry-%s.jsonl", time.Now().Format(TimeStamp)))
+	if err := os.Rename(lastOutput, next); err != nil {
+		return fmt.Errorf("failed to rename output file: %w", err)
+	}
+	s.file = nil
+	s.staticInfo = nil
+	s.graphics = nil
+	s.physics = nil
+	s.trackLength = 0
+	s.startTraveled = 0
+	s.distanceTraveled = 0
+	s.activeTime = time.Time{}
+	return nil
+}
+
+func (s *State) IsActive() bool {
+	return time.Since(s.activeTime) > 1*time.Second
+}
+
+func (s *State) IsStopped() bool {
+	return time.Since(s.activeTime) > 5*time.Second
+}
+
+func (s *State) Dir(staticInfo *telemetry.StaticInfo) string {
+	carModel := staticInfo.CarModelString()
+	length := staticInfo.TrackSplineLength
+	if length == 0 || carModel == "" {
+		return ""
+	}
+	return filepath.Join(userDir, fmt.Sprintf("%f", length), carModel)
+}
+
+func (s *State) Update() error {
+	modified := false
+	record := telemetry.Telemetry{}
+	staticInfo, err := getStaticInfo()
+	if err != nil {
+		s.Stop()
+		return err
+	}
+	courceChange := false
+	if staticInfo != nil {
+		valid := staticInfo.TrackSplineLength > 0 && len(staticInfo.CarModelString()) > 0
+		if valid {
+			if s.staticInfo == nil {
+				log.Println("Initializing Course")
+				courceChange = true
+			} else if s.staticInfo.TrackSplineLength != staticInfo.TrackSplineLength {
+				log.Printf("Course Change Detected - TrackSplineLength: %f -> %f", s.staticInfo.TrackSplineLength, staticInfo.TrackSplineLength)
+				courceChange = true
+			} else if s.staticInfo.CarModelString() != staticInfo.CarModelString() {
+				log.Printf("Course Change Detected - CarModelString: %s -> %s", s.staticInfo.CarModelString(), staticInfo.CarModelString())
+				courceChange = true
 			}
-			if lastOutputFile == nil && staticInfo.TrackSplineLength > 0 {
-				trackDir := filepath.Join(userDir, fmt.Sprintf("%f", staticInfo.TrackSplineLength), staticInfo.CarModelString())
-				if err := os.MkdirAll(trackDir, 0755); err != nil {
-					log.Fatalln("failed to create track directory:", err)
+			if courceChange {
+				if err := s.Stop(); err != nil {
+					log.Println(err)
 				}
-				lastOutput = filepath.Join(trackDir, "current.json")
-				fp, err := os.Create(lastOutput)
-				if err != nil {
-					log.Fatalln("failed to create output file:", err)
-				}
-				lastOutputFile = fp
-				waitStop = 0
+				s.staticInfo = staticInfo
+				log.Print(s.staticInfo)
 			}
 		}
-		if graphics.PacketId != lastGraphics.PacketId {
-			lastGraphics = graphics
-			if graphics.PacketId%60 == 0 {
-				b, _ := json.Marshal(graphics)
-				log.Printf("graphics: %s", string(b))
-				log.Println("DistanceTraveled:", graphics.DistanceTraveled, "/", staticInfo.TrackSplineLength)
-				log.Println("PlayerCarCoordinates:", graphics.PlayerCarCoordinates())
+	}
+	if s.staticInfo == nil {
+		return nil
+	}
+	graphics, err := getGraphics()
+	if err != nil {
+		s.Stop()
+		return err
+	}
+	if s.graphics == nil {
+		s.graphics = graphics
+	}
+	if s.graphics.PacketId != graphics.PacketId {
+		record.Graphics = graphics
+		s.graphics = graphics
+		if s.startTraveled == 0 {
+			s.startTraveled = graphics.DistanceTraveled
+		}
+		restart := s.distanceTraveled > graphics.DistanceTraveled
+		if restart {
+			log.Println("Restart Detected")
+			if err := s.Stop(); err != nil {
+				log.Println(err)
 			}
-			b, err := json.Marshal(&definition.Telemetry{
-				Physics:    physics,
-				Graphics:   graphics,
-				StaticInfo: staticInfo,
-			})
+			s.startTraveled = graphics.DistanceTraveled
+			return nil
+		}
+		s.distanceTraveled = graphics.DistanceTraveled
+		if s.lastGraphicsTime.IsZero() || time.Since(s.lastGraphicsTime) > 3*time.Second {
+			s.lastGraphicsTime = time.Now()
+			b, _ := json.MarshalIndent(graphics, "", "  ")
+			log.Printf("graphics: %s", string(b))
+			log.Println("DistanceTraveled:", graphics.DistanceTraveled, "/", s.staticInfo.TrackSplineLength)
+			log.Println("PlayerCarCoordinates:", graphics.PlayerCarCoordinates())
+			if s.physics != nil {
+				log.Printf("physics: %.1f %.1f %.1f %.1f %d %.1f %d",
+					s.physics.Gas, s.physics.Brake, s.physics.Clutch, s.physics.SteerAngle, s.physics.Gear,
+					s.physics.SpeedKmh, s.physics.Rpms)
+			}
+		}
+		modified = true
+	}
+	physics, err := getPhysics()
+	if err != nil {
+		s.Stop()
+		return err
+	}
+	if s.physics == nil {
+		s.physics = physics
+	}
+	active := s.physics.PacketId != physics.PacketId
+	if active {
+		if physics.CurrentMaxRpm > 0 {
+			record.Physics = physics
+			s.physics = physics
+			modified = true
+		}
+	}
+	if s.file == nil && modified {
+		if err := s.Start(); err != nil {
+			return err
+		}
+		record.StaticInfo = s.staticInfo
+		modified = true
+	}
+	if modified {
+		if s.file != nil {
+			b, err := json.Marshal(&record)
 			if err != nil {
-				log.Fatal("json marshal failed:", err)
+				return err
 			}
-			if lastOutputFile != nil {
-				fmt.Fprintln(lastOutputFile, string(b))
-			}
-		} else {
-			if waitStop < 1000 {
-				waitStop++
-			} else {
-				if lastOutputFile != nil {
-					info, err := lastOutputFile.Stat()
-					if err != nil {
-						log.Fatalln("failed to stat output file:", err)
-					}
-					empty := info.Size() == 0
-					lastOutputFile.Close()
-					if empty {
-						os.Remove(lastOutput)
-					} else {
-						next := filepath.Join(filepath.Dir(lastOutput), fmt.Sprintf("telemetry-%s.json", time.Now().Format(TimeStamp)))
-						if err := os.Rename(lastOutput, next); err != nil {
-							log.Fatalln("failed to rename output file:", err)
-						}
-					}
-				}
-				lastOutputFile = nil
-				lastOutput = ""
-			}
+			fmt.Fprintln(s.file, string(b))
 		}
-		if staticInfo.CarModelString() != lastStaticInfo.CarModelString() {
-			lastStaticInfo = staticInfo
-			b, _ := json.Marshal(staticInfo)
-			log.Printf("staticInfo: %s", string(b))
-			log.Println("CarModelString:", staticInfo.CarModelString())
+	}
+	if modified || active {
+		s.activeTime = time.Now()
+	}
+	if s.IsStopped() {
+		if err := s.Stop(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func main() {
+	tick := time.NewTicker(time.Millisecond)
+	state := NewState()
+	for range tick.C {
+		if err := state.Update(); err != nil {
+			log.Print(err)
+			time.Sleep(3 * time.Second)
+			continue
 		}
 	}
 }
