@@ -31,7 +31,7 @@ func init() {
 	if err != nil {
 		log.Fatal("failed to get user cache dir", "error", err)
 	}
-	userDir = filepath.Join(conf, "ac-telemetry")
+	userDir = filepath.Join(conf, "acr-logger")
 	if err := os.MkdirAll(userDir, 0755); err != nil {
 		log.Fatal("failed to create user directory", "error", err)
 	}
@@ -245,7 +245,9 @@ func (s *State) Start() error {
 	//b, _ := json.MarshalIndent(s.staticInfo, "", "  ")
 	//log.Printf("staticInfo: %s", string(b))
 	log.Println("CarModelString:", s.staticInfo.CarModelString())
-	s.ffb.Activate()
+	if s.ffb != nil {
+		s.ffb.Activate()
+	}
 	return nil
 }
 
@@ -268,7 +270,9 @@ func (s *State) Stop() error {
 	s.startTraveled = 0
 	s.distanceTraveled = 0
 	s.activeTime = time.Time{}
-	s.ffb.Deactivate()
+	if s.ffb != nil {
+		s.ffb.Deactivate()
+	}
 	return nil
 }
 
@@ -377,18 +381,21 @@ func (s *State) Update() error {
 			s.physics = physics
 			modified = true
 		}
-		slip := math.Abs(float64(physics.SlipRatio[0] / 30))
-		slip += math.Abs(float64(physics.SlipRatio[1] / 30))
-		slip += math.Abs(float64(physics.SlipRatio[2] / 60))
-		slip += math.Abs(float64(physics.SlipRatio[3] / 60))
-		if slip > 0.04 {
-			slip = 0.04
+		slip := float32(math.Abs(float64(physics.SlipRatio[0] / 40)))
+		slip += float32(math.Abs(float64(physics.SlipRatio[1] / 40)))
+		slip += float32(math.Abs(float64(physics.SlipRatio[2] / 120)))
+		slip += float32(math.Abs(float64(physics.SlipRatio[3] / 120)))
+		if slip > 0.03 {
+			slip = 0.03
 		}
 		freq := float32(10 + physics.SpeedKmh*0.5)
 		if freq > 50 {
 			freq = 50
 		}
-		s.ffb.SetVibration(0, freq, float32(slip))
+		slip = slip * freq / 50
+		if s.ffb != nil {
+			s.ffb.SetVibration(0, freq, slip)
+		}
 	}
 	if s.file == nil && modified {
 		if err := s.Start(); err != nil {
