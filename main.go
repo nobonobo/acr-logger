@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -133,59 +134,215 @@ func getStaticInfo() (*telemetry.StaticInfo, error) {
 	return &dst, nil
 }
 
+const (
+	devicePort = "COM3"
+	// RPC呼び出しのタイムアウト。生成クライアントはcontext.Background()で
+	// 呼び出すためタイムアウトが無く、デバイスが無応答だと永久に止まる。
+	rpcTimeout = 500 * time.Millisecond
+	// 再接続試行の最小間隔
+	reconnectInterval = 1 * time.Second
+)
+
+var errNotConnected = fmt.Errorf("device not connected")
+
 type FFB struct {
-	svc     *service.ServiceIrpcClient
-	active  bool
-	params  [4]service.Vibration
-	started [4]bool
+	mu          sync.Mutex
+	conn        serial.Port
+	ep          *irpc.Endpoint
+	svc         *service.ServiceIrpcClient
+	lastAttempt time.Time
+	active      bool
+	params      [4]service.Vibration
+	started     [4]bool
 }
 
-func NewFFB(svc *service.ServiceIrpcClient) *FFB {
+func NewFFB() *FFB {
 	params := [4]service.Vibration{
 		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 30 * q16.Scale},
 		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 40 * q16.Scale},
 		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 50 * q16.Scale},
 		{Gain: 0, EffectType: 4, Duration: 0, Frequency: 60 * q16.Scale},
 	}
-	return &FFB{svc: svc, params: params}
+	f := &FFB{params: params}
+	f.mu.Lock()
+	f.connectLocked()
+	f.mu.Unlock()
+	return f
 }
+
+// connectLocked は未接続なら接続を試みる。f.mu を保持した状態で呼ぶこと。
+// 接続できたら started をリセットする（デバイス側の状態は接続ごとに初期化されるため）。
+func (f *FFB) connectLocked() bool {
+	if f.svc != nil {
+		return true
+	}
+	if time.Since(f.lastAttempt) < reconnectInterval {
+		return false
+	}
+	f.lastAttempt = time.Now()
+	conn, err := serial.Open(devicePort, &serial.Mode{
+		BaudRate: 115200 * 8,
+		Parity:   serial.NoParity,
+		DataBits: 8,
+		StopBits: serial.OneStopBit,
+	})
+	if err != nil {
+		log.Printf("failed to open %s: %v", devicePort, err)
+		return false
+	}
+	ep := irpc.NewEndpoint(conn)
+	svc, err := service.NewServiceIrpcClient(ep)
+	if err != nil {
+		log.Printf("failed to create rpc client: %v", err)
+		ep.Close()
+		conn.Close()
+		return false
+	}
+	f.conn = conn
+	f.ep = ep
+	f.svc = svc
+	f.started = [4]bool{}
+	log.Println("device connected")
+	return true
+}
+
+// dropLocked は現在の接続を破棄する。f.mu を保持した状態で呼ぶこと。
+// エンドポイントを閉じると、応答待ちで止まっている呼び出しもエラーで戻る。
+func (f *FFB) dropLocked() {
+	if f.ep != nil {
+		f.ep.Close()
+		f.ep = nil
+	}
+	if f.conn != nil {
+		f.conn.Close()
+		f.conn = nil
+	}
+	f.svc = nil
+	f.started = [4]bool{}
+}
+
+// call はRPC呼び出しを実行し、エラーまたはタイムアウトで接続を破棄する。
+// 次回の呼び出し時に connectLocked が再接続するので、自動復旧する。
+func (f *FFB) call(fn func(svc *service.ServiceIrpcClient) error) error {
+	f.mu.Lock()
+	if !f.connectLocked() {
+		f.mu.Unlock()
+		return errNotConnected
+	}
+	svc := f.svc
+	f.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- fn(svc) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(rpcTimeout):
+		err = fmt.Errorf("rpc timeout (%s)", rpcTimeout)
+	}
+	if err != nil {
+		f.mu.Lock()
+		if f.svc == svc { // 既に新しい接続へ切り替わっていたら触らない
+			log.Printf("device disconnected: %v", err)
+			f.dropLocked()
+		}
+		f.mu.Unlock()
+	}
+	return err
+}
+
+func (f *FFB) Close() {
+	f.mu.Lock()
+	f.dropLocked()
+	f.mu.Unlock()
+}
+
 func (f *FFB) Activate() {
+	f.mu.Lock()
+	f.active = true
+	f.mu.Unlock()
 	for i := 0; i < 1; i++ {
-		if !f.started[i] {
-			if err := f.svc.StartVibration(i); err == nil {
-				f.started[i] = true
-			} else {
-				log.Printf("failed to start vibration %d: %v", i, err)
-			}
+		f.mu.Lock()
+		started := f.started[i]
+		f.mu.Unlock()
+		if started {
+			continue
+		}
+		if err := f.call(func(svc *service.ServiceIrpcClient) error {
+			return svc.StartVibration(i)
+		}); err != nil {
+			log.Printf("failed to start vibration %d: %v", i, err)
+		} else {
+			f.mu.Lock()
+			f.started[i] = true
+			f.mu.Unlock()
 		}
 	}
-	f.active = true
 }
 
 func (f *FFB) Deactivate() {
-	if f.active {
-		if err := f.svc.StopAll(); err != nil {
-			log.Printf("failed to stop all vibration: %v", err)
+	f.mu.Lock()
+	wasActive := f.active
+	f.active = false
+	f.mu.Unlock()
+	if !wasActive {
+		return
+	}
+	if err := f.call(func(svc *service.ServiceIrpcClient) error {
+		return svc.StopAll()
+	}); err != nil {
+		log.Printf("failed to stop all vibration: %v", err)
+	}
+	for i := 0; i < 1; i++ {
+		f.mu.Lock()
+		started := f.started[i]
+		f.mu.Unlock()
+		if !started {
+			continue
 		}
-		for i := 0; i < 1; i++ {
-			if f.started[i] {
-				if err := f.svc.StopVibration(i); err == nil {
-					f.started[i] = false
-				} else {
-					log.Printf("failed to start vibration %d: %v", i, err)
-				}
-			}
+		if err := f.call(func(svc *service.ServiceIrpcClient) error {
+			return svc.StopVibration(i)
+		}); err != nil {
+			log.Printf("failed to stop vibration %d: %v", i, err)
+		} else {
+			f.mu.Lock()
+			f.started[i] = false
+			f.mu.Unlock()
 		}
 	}
-	f.active = false
 }
 
 func (f *FFB) Update() error {
-	if !f.active {
+	f.mu.Lock()
+	active := f.active
+	if !active {
+		// セッション開始時にすぐ使えるよう、未接続なら再接続だけ試みる
+		f.connectLocked()
+	}
+	f.mu.Unlock()
+	if !active {
 		return nil
 	}
 	for i := 0; i < 1; i++ {
-		if err := f.svc.SetVibration(i, &f.params[i]); err != nil {
+		f.mu.Lock()
+		started := f.started[i]
+		param := f.params[i]
+		f.mu.Unlock()
+		if !started {
+			// 再接続直後はデバイス側で開始されていないので開始し直す
+			if err := f.call(func(svc *service.ServiceIrpcClient) error {
+				return svc.StartVibration(i)
+			}); err != nil {
+				log.Printf("failed to start vibration %d: %v", i, err)
+				continue
+			}
+			f.mu.Lock()
+			f.started[i] = true
+			f.mu.Unlock()
+		}
+		if err := f.call(func(svc *service.ServiceIrpcClient) error {
+			return svc.SetVibration(i, &param)
+		}); err != nil {
 			log.Printf("failed to set vibration %d: %v", i, err)
 		}
 	}
@@ -199,10 +356,12 @@ func (f *FFB) SetVibration(index int, freq, gain float32) error {
 	if gain < 0 || gain > 1 {
 		return fmt.Errorf("invalid gain: %f", gain)
 	}
+	f.mu.Lock()
 	param := f.params[index]
 	param.Frequency = int32(freq * float32(q16.Scale))
 	param.Gain = int32(gain * float32(q16.Scale))
 	f.params[index] = param
+	f.mu.Unlock()
 	return nil
 }
 
@@ -425,22 +584,8 @@ func (s *State) Update() error {
 }
 
 func main() {
-	conn, err := serial.Open("COM3", &serial.Mode{
-		BaudRate: 115200 * 8,
-		Parity:   serial.NoParity,
-		DataBits: 8,
-		StopBits: serial.OneStopBit,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer conn.Close()
-	ep := irpc.NewEndpoint(conn)
-	svc, err := service.NewServiceIrpcClient(ep)
-	if err != nil {
-		log.Fatal(err)
-	}
-	ffb := NewFFB(svc)
+	ffb := NewFFB()
+	defer ffb.Close()
 	go func() {
 		tick := time.NewTicker(10 * time.Millisecond)
 		defer tick.Stop()
