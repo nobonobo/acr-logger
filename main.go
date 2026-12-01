@@ -7,6 +7,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -365,9 +367,38 @@ func (f *FFB) SetVibration(index int, freq, gain float32) error {
 	return nil
 }
 
+// parseCurrentTime parses ACR's CurrentTime string (e.g. "09:32.678")
+// into a duration. ACR leaves the integer millisecond timing fields
+// (ICurrentTime / ILastTime / IBestTime) at zero and never populates
+// LastTime / BestTime / Split, so this string is the only live stage
+// timer available from shared memory.
+func parseCurrentTime(s string) time.Duration {
+	parts := strings.Split(s, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0
+	}
+	seconds, err := strconv.ParseFloat(parts[len(parts)-1], 64)
+	if err != nil {
+		return 0
+	}
+	total := time.Duration(seconds * float64(time.Second))
+	mult := time.Minute
+	for i := len(parts) - 2; i >= 0; i-- {
+		v, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return 0
+		}
+		total += time.Duration(v) * mult
+		mult *= 60
+	}
+	return total
+}
+
 type State struct {
 	ffb              *FFB
 	file             *os.File
+	startedAt        time.Time
+	maxStageTime     time.Duration
 	recorded         int
 	staticInfo       *telemetry.StaticInfo
 	graphics         *telemetry.Graphics
@@ -400,10 +431,13 @@ func (s *State) Start() error {
 		return err
 	}
 	s.file = fp
+	s.startedAt = time.Now()
+	s.maxStageTime = 0
 	log.Println("Recording Start ==================================")
 	//b, _ := json.MarshalIndent(s.staticInfo, "", "  ")
 	//log.Printf("staticInfo: %s", string(b))
 	log.Println("CarModelString:", s.staticInfo.CarModelString())
+	log.Println("TrackString:", s.staticInfo.TrackString())
 	if s.ffb != nil {
 		s.ffb.Activate()
 	}
@@ -415,6 +449,16 @@ func (s *State) Stop() error {
 		return nil
 	}
 	log.Println("Recording Stop ===================================")
+	if s.staticInfo != nil {
+		log.Println("TrackString:", s.staticInfo.TrackString())
+		log.Println("CarModelString:", s.staticInfo.CarModelString())
+	}
+	if s.maxStageTime > 0 {
+		log.Println("StageTime:", s.maxStageTime.String())
+	}
+	if !s.startedAt.IsZero() {
+		log.Println("RecordDuration:", time.Since(s.startedAt).Round(time.Second).String())
+	}
 	lastOutput := s.file.Name()
 	s.file.Close()
 	next := filepath.Join(filepath.Dir(lastOutput), fmt.Sprintf("telemetry-%s.jsonl", time.Now().Format(TimeStamp)))
@@ -429,6 +473,8 @@ func (s *State) Stop() error {
 	s.startTraveled = 0
 	s.distanceTraveled = 0
 	s.activeTime = time.Time{}
+	s.startedAt = time.Time{}
+	s.maxStageTime = 0
 	if s.ffb != nil {
 		s.ffb.Deactivate()
 	}
@@ -445,11 +491,11 @@ func (s *State) IsStopped() bool {
 
 func (s *State) Dir(staticInfo *telemetry.StaticInfo) string {
 	carModel := staticInfo.CarModelString()
-	length := staticInfo.TrackSplineLength
-	if length == 0 || carModel == "" {
+	track := staticInfo.TrackString()
+	if track == "" || carModel == "" {
 		return ""
 	}
-	return filepath.Join(userDir, fmt.Sprintf("%f", length), carModel)
+	return filepath.Join(userDir, track, carModel)
 }
 
 func (s *State) Update() error {
@@ -462,13 +508,13 @@ func (s *State) Update() error {
 	}
 	courceChange := false
 	if staticInfo != nil {
-		valid := staticInfo.TrackSplineLength > 0 && len(staticInfo.CarModelString()) > 0
+		valid := len(staticInfo.TrackString()) > 0 && len(staticInfo.CarModelString()) > 0
 		if valid {
 			if s.staticInfo == nil {
 				log.Println("Initializing Course")
 				courceChange = true
-			} else if s.staticInfo.TrackSplineLength != staticInfo.TrackSplineLength {
-				log.Printf("Course Change Detected - TrackSplineLength: %f -> %f", s.staticInfo.TrackSplineLength, staticInfo.TrackSplineLength)
+			} else if s.staticInfo.TrackString() != staticInfo.TrackString() {
+				log.Printf("Course Change Detected - Track: %s -> %s", s.staticInfo.TrackString(), staticInfo.TrackString())
 				courceChange = true
 			} else if s.staticInfo.CarModelString() != staticInfo.CarModelString() {
 				log.Printf("Course Change Detected - CarModelString: %s -> %s", s.staticInfo.CarModelString(), staticInfo.CarModelString())
@@ -490,6 +536,9 @@ func (s *State) Update() error {
 	if err != nil {
 		s.Stop()
 		return err
+	}
+	if d := parseCurrentTime(graphics.CurrentTimeString()); d > s.maxStageTime {
+		s.maxStageTime = d
 	}
 	if s.graphics == nil {
 		s.graphics = graphics
